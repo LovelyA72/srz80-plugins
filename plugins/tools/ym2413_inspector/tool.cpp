@@ -171,6 +171,23 @@ uint8_t get_register_field(const Tool &tool, uint32_t reg, uint32_t shift, uint3
     return static_cast<uint8_t>((property->value.unsigned_value & mask) >> shift);
 }
 
+bool hex_byte(const char *label, const char *id, uint32_t &value, bool beside_previous = false) {
+    const auto &style = ImGui::GetStyle();
+    const float value_width = ImGui::CalcTextSize("0x0000").x + style.FramePadding.x * 2;
+    const float width = ImGui::CalcTextSize(label).x + style.ItemInnerSpacing.x + value_width;
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (beside_previous && ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+        ImGui::SameLine();
+    const bool label_fits = width <= ImGui::GetContentRegionAvail().x;
+    if (label_fits)
+        ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (label_fits)
+        ImGui::SameLine(0, style.ItemInnerSpacing.x);
+    ImGui::SetNextItemWidth(std::clamp(value_width, 1.0f, std::max(1.0f, ImGui::GetContentRegionAvail().x)));
+    return srz80::gui::input_hexadecimal(id, value, 8);
+}
+
 void draw_interface(Tool &tool) {
     if (!ImGui::TreeNodeEx("Interface", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth))
         return;
@@ -181,14 +198,13 @@ void draw_interface(Tool &tool) {
     uint32_t address = address_property ? static_cast<uint32_t>(address_property->value.unsigned_value) : 0;
     uint32_t data = data_property ? static_cast<uint32_t>(data_property->value.unsigned_value) : 0;
 
-    if (srz80::gui::input_hexadecimal("Address", address, 8)) {
-        SrhValue v{SRH_INIT(SrhValue), address, 0, {}};
-        set_property(tool, "Address", v);
+    if (hex_byte("Address", "##Address", address)) {
+        SrhValue edited{SRH_INIT(SrhValue), address, 0, {}};
+        set_property(tool, "Address", edited);
     }
-    ImGui::SameLine();
-    if (srz80::gui::input_hexadecimal("Data", data, 8)) {
-        SrhValue v{SRH_INIT(SrhValue), data, 0, {}};
-        set_property(tool, "Data", v);
+    if (hex_byte("Data", "##Data", data, true)) {
+        SrhValue edited{SRH_INIT(SrhValue), data, 0, {}};
+        set_property(tool, "Data", edited);
     }
 
     ImGui::TreePop();
@@ -240,21 +256,14 @@ void draw_control(Tool &tool) {
     if (!ImGui::TreeNodeEx("Control", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth))
         return;
 
-    if (ImGui::BeginTable("ym2413 control", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        bool rhythm = get_register_bit(tool, 0x0E, 5);
-        if (ImGui::Checkbox("Rhythm Enable", &rhythm))
-            set_register_bit(tool, 0x0E, 5, rhythm);
+    bool rhythm = get_register_bit(tool, 0x0E, 5);
+    if (ImGui::Checkbox("Rhythm Enable", &rhythm))
+        set_register_bit(tool, 0x0E, 5, rhythm);
 
-        ImGui::TableNextColumn();
-        const auto *test_property = find_property(tool, "R0F");
-        uint32_t test = test_property ? static_cast<uint32_t>(test_property->value.unsigned_value) : 0;
-        if (srz80::gui::input_hexadecimal("Test", test, 8)) {
-            set_register_raw(tool, 0x0F, static_cast<uint8_t>(test & 0xFF));
-        }
-        ImGui::EndTable();
-    }
+    const auto *test_property = find_property(tool, "R0F");
+    uint32_t test = test_property ? static_cast<uint32_t>(test_property->value.unsigned_value) : 0;
+    if (hex_byte("Test", "##Test", test, true))
+        set_register_raw(tool, 0x0F, static_cast<uint8_t>(test & 0xFF));
     ImGui::TreePop();
 }
 
@@ -594,14 +603,20 @@ SrhStatus SRH_CALL draw(void *instance, uint32_t *open) {
             }
 
             const char *selected_name = selected_it->name;
-            if (ImGui::BeginCombo("YM2413", selected_name)) {
+            const auto &style = ImGui::GetStyle();
+            const float available = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+            const float combo_width = ImGui::CalcTextSize(selected_name).x + style.FramePadding.x * 2 +
+                                      ImGui::GetFrameHeight();
+            const float label_width = ImGui::CalcTextSize("YM2413").x + style.ItemInnerSpacing.x;
+            const bool label_fits = combo_width + label_width <= available;
+            ImGui::SetNextItemWidth(std::min(combo_width, available));
+            if (ImGui::BeginCombo(label_fits ? "YM2413###card" : "###card", selected_name)) {
                 for (const auto &card : tool.cards) {
                     if (ImGui::Selectable(card.name, card.id == tool.selected))
                         tool.selected = card.id;
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SameLine();
 
             refresh_properties(tool, tool.selected);
             draw_interface(tool);
