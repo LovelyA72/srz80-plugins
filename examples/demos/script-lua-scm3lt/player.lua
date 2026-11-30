@@ -24,7 +24,7 @@
 --                      cgmm  
 --
 -- Set song.txt to the two-digit hexadecimal GSF song index, TRACKS.md lists
--- the album. The mixer is an approximation: no per-note attack/release envelope.
+-- the album.
 local SPACE, DAC_LEFT, DAC_RIGHT = "scm3lt.io", 0x10, 0x20
 local RATE, BLOCK = 22919, 16
 local DATA_OFFSET = 0x84DD3D0 - 0x84D62C0

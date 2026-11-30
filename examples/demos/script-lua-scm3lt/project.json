@@ -78,8 +78,9 @@
   "time_mode": "project",
   "tool_state": {
     "keyboard": "{\"endpoint\":\"\",\"schema\":1}",
-    "midi": "{\"endpoint\":\"\",\"path\":\"\",\"schema\":1}",
-    "patch_bay": "{\"flips\":{},\"layouts\":{},\"pan\":[30.0,50.0],\"zoom\":1.0}"
+    "midi": "{\"endpoint\":\"\",\"schema\":1}",
+    "patch_bay": "{\"flips\":{},\"layouts\":{},\"pan\":[30.0,50.0],\"zoom\":1.0}",
+    "z80_assembler": "{\"schema\":1,\"sources\":{}}"
   },
   "version": 2
 }
