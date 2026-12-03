@@ -37,9 +37,11 @@ SrhStatus SRH_CALL write(void *p, uint64_t address, uint8_t value) {
 }
 SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhConfig *config, void **result) {
     return srz80::sdk::guard([&]() -> SrhStatus {
+        if (result) *result = nullptr;
         if (!srz80::sdk::valid(host) || !srz80::sdk::valid(config) || !result || !config->size ||
             config->size > 64 * 1024 * 1024 || config->base > UINT64_MAX - (config->size - 1))
             return SRH_INVALID;
+        if (!host->map) return SRH_UNAVAILABLE;
         auto ram = std::make_unique<Ram>(
             Ram{config->base, std::vector<uint8_t>(static_cast<size_t>(config->size), 0)});
         SrhMapping m{SRH_INIT(SrhMapping),
@@ -51,7 +53,7 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
                      read,
                      write,
                      read,
-                     read_word};
+                     read_word, ram->bytes.data(), ram->bytes.data()};
         SrhHandle mapping = 0;
         auto status = host->map(host->context, owner, &m, &mapping);
         if (status != SRH_OK)

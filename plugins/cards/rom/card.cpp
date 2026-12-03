@@ -28,10 +28,12 @@ SrhStatus SRH_CALL read_word(void *p, uint64_t address, uint32_t *value) {
 }
 SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhConfig *config, void **result) {
     return srz80::sdk::guard([&]() -> SrhStatus {
+        if (result) *result = nullptr;
         if (!srz80::sdk::valid(host) || !srz80::sdk::valid(config) || !result || !config->image ||
             !config->image_size || config->image_size > 64 * 1024 * 1024 ||
             config->base > UINT64_MAX - (config->image_size - 1))
             return SRH_INVALID;
+        if (!host->map) return SRH_UNAVAILABLE;
         auto rom = std::make_unique<Rom>(
             Rom{config->base, std::vector<uint8_t>(config->image, config->image + config->image_size)});
         SrhMapping m{SRH_INIT(SrhMapping),
@@ -43,7 +45,7 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
                      read,
                      nullptr,
                      read,
-                     read_word};
+                     read_word, rom->bytes.data(), nullptr};
         SrhHandle mapping = 0;
         auto status = host->map(host->context, owner, &m, &mapping);
         if (status != SRH_OK)

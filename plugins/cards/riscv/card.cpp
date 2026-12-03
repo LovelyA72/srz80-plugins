@@ -1,5 +1,5 @@
 #include <state.hpp>
-#include <boundary.hpp>
+#include <fetch.hpp>
 #include <capstone/capstone.h>
 
 extern "C" {
@@ -53,6 +53,7 @@ struct Cpu {
     const SrhHostConfigV1 *host_config = nullptr;
     const SrhHostDebugV1 *debug = nullptr;
     const SrhHostMemoryV1 *memory = nullptr;
+    srz80::sdk::FetchWindow window;
     SrhHandle owner = 0;
     SrhHandle memory_space = 0;
     SrhHandle irq_signal = 0;
@@ -69,6 +70,7 @@ struct Cpu {
     uint32_t ticks_until_batch = 0;
     uint32_t jit_batch_instructions = 1024;
     bool irq_asserted = false;
+    bool subscribed_level = false;
 
     ~Cpu() {
         if (capstone)
@@ -132,7 +134,20 @@ struct Cpu {
             if (execution_engine == ExecutionEngine::jit) stop("RISC-V bus error");
         }
     }
+    bool transfer(uint32_t address, uint8_t *bytes, uint32_t size, bool write) {
+        if (address > UINT32_MAX - (size - 1) || trace_enabled || !memory || !srz80::sdk::has_field(memory, &SrhHostMemoryV1::transfer) ||
+            !memory->transfer) return false;
+        const auto status = memory->transfer(memory->context, owner, memory_space, address, bytes, size, write);
+        if (status == SRH_UNAVAILABLE) return false;
+        if (status != SRH_OK) {
+            bus_error = status;
+            if (execution_engine == ExecutionEngine::jit) stop("RISC-V bus error");
+        }
+        return true;
+    }
     uint16_t read_half(uint32_t address, uint32_t kind) {
+        uint8_t bytes[2]{};
+        if (transfer(address, bytes, 2, false)) return uint16_t(bytes[0] | (bytes[1] << 8));
         uint16_t value = read_byte(address, kind);
         value |= static_cast<uint16_t>(read_byte(address + 1, kind)) << 8;
         return value;
@@ -141,7 +156,7 @@ struct Cpu {
         // The host admits this path only for a single contiguous mapping with
         // tracing and watchpoints disabled. Never cache RAM/ROM or bus routes
         // here: live card insertion and self-modifying code remain visible.
-        if (!trace_enabled && memory && memory->read_word) {
+        if (address <= UINT32_MAX - 3 && !trace_enabled && memory && memory->read_word) {
             uint32_t value = 0;
             const auto status = memory->read_word(memory->context, owner, memory_space,
                                                    address, &value);
@@ -160,13 +175,22 @@ struct Cpu {
         return value;
     }
     uint32_t fetch_word(uint32_t address) {
+        if (!trace_enabled) {
+            if (const auto *bytes = window.lookup(address, 4))
+                return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) |
+                       (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
+        }
         return read_word(address, TRACE_KIND_OPCODE);
     }
     void write_half(uint32_t address, uint16_t value) {
+        uint8_t bytes[] = {uint8_t(value), uint8_t(value >> 8)};
+        if (transfer(address, bytes, sizeof(bytes), true)) return;
         write_byte(address, static_cast<uint8_t>(value));
         write_byte(address + 1, static_cast<uint8_t>(value >> 8));
     }
     void write_word(uint32_t address, uint32_t value) {
+        uint8_t bytes[] = {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
+        if (transfer(address, bytes, sizeof(bytes), true)) return;
         write_byte(address, static_cast<uint8_t>(value));
         write_byte(address + 1, static_cast<uint8_t>(value >> 8));
         write_byte(address + 2, static_cast<uint8_t>(value >> 16));
@@ -193,9 +217,12 @@ struct Cpu {
     SrhStatus tick() {
         if (halted || rv_has_halted(rv))
             return SRH_OK;
-        const auto irq_status = refresh_irq();
-        if (irq_status != SRH_OK)
-            return irq_status;
+        if (subscribed_level) {
+            rv_set_machine_external_interrupt(rv, irq_asserted);
+        } else {
+            const auto status = refresh_irq();
+            if (status != SRH_OK) return status;
+        }
         // The signal is sampled at a CPU boundary, so a card cannot re-enter
         // this CPU while it is executing.
         rv_service_machine_interrupts(rv);
@@ -219,11 +246,11 @@ struct Cpu {
             return bus_error;
         }
 #endif
-        if (srz80::sdk::has_field(debug, &SrhHostDebugV1::trace_enabled))
+        if (srz80::sdk::has_field(debug, &SrhHostDebugV1::trace_enabled) && debug->trace_enabled)
             trace_enabled = debug->trace_enabled(debug->context) != 0;
         const auto pc = rv_get_pc(rv);
         const bool boundary_required =
-            !srz80::sdk::has_field(debug, &SrhHostDebugV1::boundary_required) ||
+            !srz80::sdk::has_field(debug, &SrhHostDebugV1::boundary_required) || !debug->boundary_required ||
             debug->boundary_required(debug->context) != 0;
         if (boundary_required) {
             auto status = debug->boundary_ex(debug->context, owner, memory_space, pc, 4, 1);
@@ -342,7 +369,8 @@ void on_memcpy(riscv_t *) {}
 SrhStatus SRH_CALL irq_callback(void *p, int32_t level) {
     return srz80::sdk::guard([&]() -> SrhStatus {
         if (!p) return SRH_INVALID;
-        return static_cast<Cpu *>(p)->set_irq(level);
+        static_cast<Cpu *>(p)->irq_asserted = level > 0;
+        return SRH_OK;
     });
 }
 
@@ -393,26 +421,24 @@ constexpr std::array<const char *, 32> aliases = {
 SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhConfig *config,
                           void **result) {
     return srz80::sdk::guard([&]() -> SrhStatus {
+        if (result) *result = nullptr;
         if (!srz80::sdk::valid(host) || !srz80::sdk::valid(config) || !result || !config->space ||
             config->clock >= 3 || config->reset_vector > UINT32_MAX)
             return SRH_INVALID;
         const void *extension = nullptr;
-        if (!host->query || host->query(host->context, "host.debug.v1", &extension) != SRH_OK ||
+        if (!host->read || !host->write || !host->subscribe_clock || !host->query || host->query(host->context, "host.debug.v1", &extension) != SRH_OK ||
             !extension)
             return SRH_UNAVAILABLE;
         auto debug = static_cast<const SrhHostDebugV1 *>(extension);
-        if (!srz80::sdk::valid(debug))
+        if (!srz80::sdk::valid(debug) || !debug->register_disasm || !debug->boundary_ex ||
+            !debug->request_stop || !debug->set_trace_kind)
             return SRH_UNAVAILABLE;
 
         auto cpu = std::make_unique<Cpu>();
         cpu->host = host;
         cpu->debug = debug;
-        extension = nullptr;
-        if (host->query(host->context, "host.memory.v1", &extension) == SRH_OK && extension) {
-            auto memory = static_cast<const SrhHostMemoryV1 *>(extension);
-            if (srz80::sdk::valid(memory))
-                cpu->memory = memory;
-        }
+        cpu->memory = srz80::sdk::host_memory(host);
+        cpu->window.bind(cpu->memory, owner, config->space);
         cpu->owner = owner;
         cpu->memory_space = config->space;
         cpu->clock = config->clock;
@@ -469,9 +495,17 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
             host->signal_find(host->context, "IRQ", &cpu->irq_signal) != SRH_OK ||
             !cpu->irq_signal)
             return SRH_UNAVAILABLE;
-        auto status = host->signal_subscribe(host->context, owner, cpu->irq_signal,
-                                             irq_callback, cpu.get(),
-                                             &cpu->irq_subscription);
+        extension = nullptr;
+        const SrhHostSignalsV1 *signals = nullptr;
+        if (host->query(host->context, "host.signals.v1", &extension) == SRH_OK)
+            signals = static_cast<const SrhHostSignalsV1 *>(extension);
+        cpu->subscribed_level = srz80::sdk::valid(signals) &&
+            srz80::sdk::has_field(signals, &SrhHostSignalsV1::subscribe_level) && signals->subscribe_level;
+        auto status = cpu->subscribed_level
+            ? signals->subscribe_level(signals->context, owner, cpu->irq_signal, irq_callback,
+                                       cpu.get(), &cpu->irq_subscription)
+            : host->signal_subscribe(host->context, owner, cpu->irq_signal, irq_callback,
+                                     cpu.get(), &cpu->irq_subscription);
         if (status != SRH_OK)
             return status;
         int32_t irq_level = 0;
@@ -615,7 +649,6 @@ SrhStatus SRH_CALL load_payload(void *p, const uint8_t *buffer, uint64_t size) {
     const auto irq_status = cpu.refresh_irq();
     if (irq_status != SRH_OK)
         return irq_status;
-    rv_set_machine_external_interrupt(cpu.rv, cpu.irq_asserted);
     cpu.instructions = state.instructions;
     cpu.ticks_until_batch = state.ticks_until_batch;
     cpu.halted = state.hart.halted != 0;

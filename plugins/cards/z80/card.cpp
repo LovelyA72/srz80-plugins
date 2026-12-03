@@ -1,5 +1,5 @@
 #include <state.hpp>
-#include <boundary.hpp>
+#include <fetch.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,8 +38,12 @@ struct Cpu {
     SrhHandle irq_signal = 0, nmi_signal = 0;
     bool irq_high = false, nmi_high = false;
     SrhStatus bus_error = SRH_OK;
+    srz80::sdk::FetchWindow window;
     bool trace_enabled = true;
 
+    ~Cpu() {
+        if (z80) z80_destroy(z80);
+    }
     void set_kind(uint32_t kind) {
         if (trace_enabled && debug)
             debug->set_trace_kind(debug->context, owner, kind);
@@ -47,7 +51,7 @@ struct Cpu {
     SrhStatus tick() {
         if (!z80)
             return SRH_INVALID;
-        if (srz80::sdk::has_field(debug, &SrhHostDebugV1::trace_enabled))
+        if (srz80::sdk::has_field(debug, &SrhHostDebugV1::trace_enabled) && debug->trace_enabled)
             trace_enabled = debug->trace_enabled(debug->context) != 0;
         if (cycles_remaining > 0) {
             --cycles_remaining;
@@ -59,7 +63,7 @@ struct Cpu {
         // attributed to the starting tick, subsequent ticks are idle T-states.
         // This keeps tick totals equal to instruction T-state totals.
         const bool boundary_required =
-            !srz80::sdk::has_field(debug, &SrhHostDebugV1::boundary_required) ||
+            !srz80::sdk::has_field(debug, &SrhHostDebugV1::boundary_required) || !debug->boundary_required ||
             debug->boundary_required(debug->context) != 0;
         if (!z80->halted && boundary_required) {
             auto status =
@@ -99,6 +103,10 @@ struct Cpu {
 
 u8 mem_read(z80_t *, u16 addr, int m1_state, void *data) {
     auto &c = *static_cast<Cpu *>(data);
+    if (!c.trace_enabled) {
+        if (const auto *byte = c.window.lookup(addr, 1, m1_state != 0))
+            return *byte;
+    }
     c.set_kind(m1_state ? TRACE_KIND_OPCODE : TRACE_KIND_OPERAND);
     uint8_t value = 0xFF;
     auto status = c.host->read(c.host->context, c.owner, c.memory_space, addr, &value);
@@ -240,21 +248,26 @@ SrhStatus SRH_CALL disasm(void *, SrhHandle, SrhHandle, uint64_t pc, const uint8
 SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhConfig *config,
                           void **result) {
     return srz80::sdk::guard([&]() -> SrhStatus {
+        if (result) *result = nullptr;
         if (!srz80::sdk::valid(host) || !srz80::sdk::valid(config) || !result || !config->space ||
             config->clock >= 3)
             return SRH_INVALID;
         const void *extension = nullptr;
-        if (!host->query || host->query(host->context, "host.resources.v1", &extension) != SRH_OK ||
+        if (!host->read || !host->write || !host->subscribe_clock || !host->signal_find ||
+            !host->signal_subscribe || !host->query)
+            return SRH_UNAVAILABLE;
+        if (host->query(host->context, "host.resources.v1", &extension) != SRH_OK ||
             !extension)
             return SRH_UNAVAILABLE;
         auto resources = static_cast<const SrhHostResourcesV1 *>(extension);
-        if (!srz80::sdk::valid(resources))
+        if (!srz80::sdk::valid(resources) || !resources->lookup)
             return SRH_UNAVAILABLE;
         extension = nullptr;
         if (host->query(host->context, "host.debug.v1", &extension) != SRH_OK || !extension)
             return SRH_UNAVAILABLE;
         auto debug = static_cast<const SrhHostDebugV1 *>(extension);
-        if (!srz80::sdk::valid(debug))
+        if (!srz80::sdk::valid(debug) || !debug->register_disasm || !debug->boundary_ex ||
+            !debug->request_stop || !debug->set_trace_kind)
             return SRH_UNAVAILABLE;
         Json json(config->config_json, config->config_json_size);
         auto io_space_name = json.get_string("io_space", "cpu0.io");
@@ -264,6 +277,7 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
             return status;
         auto cpu = std::make_unique<Cpu>();
         cpu->host = host;
+        cpu->window.bind(srz80::sdk::host_memory(host), owner, config->space);
         cpu->debug = debug;
         cpu->owner = owner;
         cpu->memory_space = config->space;
@@ -285,11 +299,13 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
         SrhHandle irq = 0, nmi = 0;
         if (host->signal_find(host->context, "IRQ", &irq) == SRH_OK && irq) {
             cpu->irq_signal = irq;
-            host->signal_subscribe(host->context, owner, irq, irq_callback, cpu.get(), &subscription);
+            status = host->signal_subscribe(host->context, owner, irq, irq_callback, cpu.get(), &subscription);
+            if (status != SRH_OK) return status;
         }
         if (host->signal_find(host->context, "NMI", &nmi) == SRH_OK && nmi) {
             cpu->nmi_signal = nmi;
-            host->signal_subscribe(host->context, owner, nmi, nmi_callback, cpu.get(), &subscription);
+            status = host->signal_subscribe(host->context, owner, nmi, nmi_callback, cpu.get(), &subscription);
+            if (status != SRH_OK) return status;
         }
         cpu->reset(true);
         *result = cpu.release();
@@ -297,10 +313,7 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
     });
 }
 void SRH_CALL destroy(void *p) {
-    auto cpu = static_cast<Cpu *>(p);
-    if (cpu->z80)
-        z80_destroy(cpu->z80);
-    delete cpu;
+    delete static_cast<Cpu *>(p);
 }
 SrhStatus SRH_CALL reset(void *p, uint32_t cold) {
     return srz80::sdk::guard([&] { return static_cast<Cpu *>(p)->reset(cold != 0); });

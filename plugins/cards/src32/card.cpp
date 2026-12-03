@@ -1,5 +1,5 @@
 #include <state.hpp>
-#include <boundary.hpp>
+#include <fetch.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +34,7 @@ enum class Mode : uint8_t { Normal, Short };
 
 struct Cpu {
     const ShouryoHost *host{};
+    const SrhHostMemoryV1 *memory{};
     SrhHandle owner{}, space{}, irq_signal{};
     uint32_t pc{}, reset{};
     uint32_t r[32]{};
@@ -88,27 +89,37 @@ struct Cpu {
         halt_bus(address, true, status);
         return false;
     }
+    bool transfer(uint32_t address, uint8_t *bytes, uint32_t size, bool writing) {
+        if (memory && address <= UINT32_MAX - (size - 1)) {
+            const auto status = memory->transfer(memory->context, owner, space, address, bytes, size, writing);
+            if (status == SRH_OK) return true;
+            if (status != SRH_UNAVAILABLE) {
+                halt_bus(address, writing, status);
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < size; ++i) {
+            if (writing ? !write8(address + i, bytes[i]) : !read8(address + i, bytes[i]))
+                return false;
+        }
+        return true;
+    }
     bool read16(uint32_t address, uint16_t &value) {
-        uint8_t high = 0, low = 0;
-        if (!read8(address, high) || !read8(address + 1, low))
-            return false;
-        value = uint16_t((uint16_t(high) << 8) | low);
+        uint8_t bytes[2]{};
+        if (!transfer(address, bytes, 2, false)) return false;
+        value = uint16_t((bytes[0] << 8) | bytes[1]);
         return true;
     }
     bool read32(uint32_t address, uint32_t &value) {
-        uint8_t bytes[kNormalSize]{};
-        for (uint32_t i = 0; i < kNormalSize; ++i)
-            if (!read8(address + i, bytes[i]))
-                return false;
+        uint8_t bytes[4]{};
+        if (!transfer(address, bytes, 4, false)) return false;
         value = (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |
                 (uint32_t(bytes[2]) << 8) | bytes[3];
         return true;
     }
     bool write32(uint32_t address, uint32_t value) {
-        for (uint32_t i = 0; i < kNormalSize; ++i)
-            if (!write8(address + i, uint8_t(value >> (24 - 8 * i))))
-                return false;
-        return true;
+        uint8_t bytes[] = {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+        return transfer(address, bytes, 4, true);
     }
 
     static uint32_t add(uint32_t base, int16_t offset) { return base + uint32_t(int32_t(offset)); }
@@ -218,9 +229,8 @@ struct Cpu {
         case 0x16: { // STH
             const uint32_t value = reg(rd);
             const uint32_t address = add(reg(rs1), offset);
-            if (!write8(address, uint8_t(value >> 8)))
-                return;
-            write8(address + 1, uint8_t(value));
+            uint8_t bytes[] = {uint8_t(value >> 8), uint8_t(value)};
+            if (!transfer(address, bytes, sizeof(bytes), true)) return;
             break;
         }
         case 0x17: write(uint32_t(reg(rs1) < reg(rs2))); break;    // SLTU
@@ -378,6 +388,9 @@ SrhStatus SRH_CALL create(const ShouryoHost *host, SrhHandle owner, const SrhCon
         }
         auto cpu = std::make_unique<Cpu>();
         cpu->host = host;
+        auto *memory = srz80::sdk::host_memory(host);
+        if (srz80::sdk::has_field(memory, &SrhHostMemoryV1::transfer) && memory->transfer)
+            cpu->memory = memory;
         cpu->owner = owner;
         cpu->space = config->space;
         cpu->reset = uint32_t(config->reset_vector);
